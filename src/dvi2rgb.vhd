@@ -66,7 +66,7 @@ entity dvi2rgb is
       kEmulateDDC : boolean := true; --will emulate a DDC EEPROM with basic EDID, if set to yes 
       kRstActiveHigh : boolean := true; --true, if active-high; false, if active-low
       kAddBUFG : boolean := true; --true, if PixelClk should be re-buffered with BUFG 
-      kClkRange : natural := 2;  -- MULT_F = kClkRange*5 (choose >=120MHz=1, >=60MHz=2, >=40MHz=3)
+      kClkRange : natural := 1;  -- MULT_F = kClkRange*5 (choose >=120MHz=1, >=60MHz=2, >=40MHz=3)
       kEdidFileName : string := "dgl_720p_cea.data";  -- Select EDID file to use
       kDebug : boolean := true;
       -- 7-series specific
@@ -96,6 +96,15 @@ entity dvi2rgb is
       aPixelClkLckd : out std_logic; -- DEPRECATED advanced use only; PixelClk and SerialClk stable
       pLocked : out std_logic; -- PixelClk and SerialClk stable, async de-assert, assert sync to PixelClk
       
+      -- HDMI Audio Packet Outputs
+      aud_pkt_valid  : out std_logic;
+      aud_pkt_type   : out std_logic_vector(7 downto 0);
+      aud_pkt_header : out std_logic_vector(23 downto 0);
+      aud_pkt_sub0   : out std_logic_vector(55 downto 0);
+      aud_pkt_sub1   : out std_logic_vector(55 downto 0);
+      aud_pkt_sub2   : out std_logic_vector(55 downto 0);
+      aud_pkt_sub3   : out std_logic_vector(55 downto 0);
+
       -- Optional DDC port
       SDA_I : in std_logic;
       SDA_O : out std_logic;
@@ -105,7 +114,9 @@ entity dvi2rgb is
       SCL_T : out std_logic;
       
       pRst : in std_logic; -- synchronous reset; will restart locking procedure
-      pRst_n : in std_logic -- synchronous reset; will restart locking procedure
+      pRst_n : in std_logic; -- synchronous reset; will restart locking procedure
+      
+      dbg : out std_logic_vector(7 downto 0)
    );
 end dvi2rgb;
 
@@ -155,6 +166,10 @@ signal aRst_int, pRst_int : std_logic;
 signal pData : std_logic_vector(23 downto 0);
 signal pVDE, pHSync, pVSync : std_logic;
 
+type raw_tmds_array_t is array (0 to 2) of std_logic_vector(9 downto 0);
+signal pRawTmds     : raw_tmds_array_t;
+signal pRawTmds_dly : raw_tmds_array_t;
+
 -- DEBUG
 signal dbg_rDlyRst : std_logic;
 signal dbg_rRdyRst : std_logic;
@@ -168,6 +183,16 @@ signal dbg_pEyeSize : eyeSize_t;
 signal pTrigOut, pTrigOutAck, rTrigOutAck, rTrigOut : std_logic;
 
 begin
+
+-- Live status flags mapped to dbg_version[7:0] -> LED[7:0]
+dbg(0) <= aLocked;  -- LED0: MMCM clock lock
+dbg(1) <= pVld(0);  -- LED1: Ch0 (Blue) PhaseAlign lock
+dbg(2) <= pVld(1);  -- LED2: Ch1 (Green) PhaseAlign lock
+dbg(3) <= pVld(2);  -- LED3: Ch2 (Red) PhaseAlign lock
+dbg(4) <= pRdy(0);  -- LED4: Ch0 ChannelBond ready
+dbg(5) <= pRdy(1);  -- LED5: Ch1 ChannelBond ready
+dbg(6) <= pRdy(2);  -- LED6: Ch2 ChannelBond ready
+dbg(7) <= pDE(0);   -- LED7: Active video (vid_pVDE) toggling
 
 ResetActiveLow: if not kRstActiveHigh generate
    aRst_int <= not aRst_n;
@@ -228,11 +253,12 @@ LockedSync: entity work.ResetBridge
 DataDecoders: for iCh in 2 downto 0 generate
    DecoderX: entity work.TMDS_Decoder
       generic map (
-         kCtlTknCount => kMinTknCntForBlank, --how many subsequent control tokens make a valid blank detection (DVI spec)
+         kCtlTknCount => 16, -- Lowered from kMinTknCntForBlank (128) so PhaseAlign locks between HDMI audio Data Islands
          kTimeoutMs => kBlankTimeoutMs, --what is the maximum time interval for a blank to be detected (DVI spec)
          kRefClkFrqMHz => 200, --what is the RefClk frequency
          kIDLY_TapValuePs => kIDLY_TapValuePs, --delay in ps per tap
-         kIDLY_TapWidth => kIDLY_TapWidth) --number of bits for IDELAYE2 tap counter   
+         kIDLY_TapWidth => kIDLY_TapWidth, --number of bits for IDELAYE2 tap counter
+         kChannelIndex => iCh) -- 0=Blue, 1=Green, 2=Red (selects correct HDMI Video Guard Band)
       port map (
          aRst                    => pLockLostRst,               
          PixelClk                => PixelClk_int,
@@ -248,13 +274,38 @@ DataDecoders: for iCh in 2 downto 0 generate
          pC1                     => pC1(iCh),                    
          pMeRdy                  => pRdy(iCh),                
          pMeVld                  => pVld(iCh),                
-         pVde                    => pDE(iCh),                  
+         pVde                    => pDE(iCh),
+         pRawTmdsOut             => pRawTmds(iCh),                  
          pDataIn(7 downto 0)     => pDataIn(iCh),   
          dbg_pEyeSize            => dbg_pEyeSize(iCh),
          dbg_pAlignErr           => dbg_pAlignErr(iCh),       
          dbg_pBitslip            => dbg_pBitslip(iCh)
       );
 end generate DataDecoders;
+
+process(PixelClk_int)
+begin
+    if rising_edge(PixelClk_int) then
+        pRawTmds_dly <= pRawTmds;
+    end if;
+end process;
+
+AudioExtractorX: entity work.hdmi_audio_extractor
+   port map (
+      PixelClk   => PixelClk_int,
+      Rst        => pLockLostRst,
+      ch0_tmds   => pRawTmds_dly(0),
+      ch1_tmds   => pRawTmds_dly(1),
+      ch2_tmds   => pRawTmds_dly(2),
+      vid_pVDE   => pDE(0),
+      pkt_valid  => aud_pkt_valid,
+      pkt_type   => aud_pkt_type,
+      pkt_header => aud_pkt_header,
+      pkt_sub0   => aud_pkt_sub0,
+      pkt_sub1   => aud_pkt_sub1,
+      pkt_sub2   => aud_pkt_sub2,
+      pkt_sub3   => aud_pkt_sub3
+   );
 
 -- RGB Output conform DVI 1.0
 -- except that it sends blank pixel during blanking

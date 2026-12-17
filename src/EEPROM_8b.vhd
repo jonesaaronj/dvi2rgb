@@ -56,7 +56,7 @@ use IEEE.STD_LOGIC_1164.ALL;
 -- Uncomment the following library declaration if using
 -- arithmetic functions with Signed or Unsigned values
 use IEEE.NUMERIC_STD.ALL;
-use std.textio.all;
+use work.hdmi_edid_pkg.all;
 
 -- Uncomment the following library declaration if instantiating
 -- any Xilinx leaf cells in this code.
@@ -84,36 +84,8 @@ end EEPROM_8b;
 
 architecture Behavioral of EEPROM_8b is
 constant kRAM_Width : integer := 8;
-type eeprom_t is array (0 to 2**kAddrBits - 1) of std_logic_vector(kRAM_Width-1 downto 0);
 
-impure function InitRamFromFile (ramfilename : in string) return eeprom_t is
-file ramfile : text is in ramfilename;
-variable ramfileline : line;
-variable ram_name	: eeprom_t;
-variable bitvec : bit_vector(kRAM_Width-1 downto 0);
-variable good : boolean;
-begin
-   assert good report "Reading EDID data from file " & ramfilename & "." severity NOTE;
-   for i in eeprom_t'range loop
-      readline (ramfile, ramfileline);
-      read (ramfileline, bitvec, good);
-      assert good report "Failed to parse EEPROM_8b init file " & ramfilename & "at line " & integer'image(i+1) & "." severity FAILURE;
-      ram_name(i) := to_stdlogicvector(bitvec);
-   end loop;
-   return ram_name;
-end function;
-
-impure function init_from_file_or_zeroes(ramfile : string) return eeprom_t is 
-begin 
-    if ramfile = "" then 
-       return (others => (others => '0')); 
-    else 
-       return InitRamFromFile(ramfile);  
-    end if; 
-end;
-
-signal eeprom : eeprom_t := init_from_file_or_zeroes(kInitFileName); 
-signal aEeprom_out : std_logic_vector(kRAM_Width-1 downto 0);
+signal EEPROM : edid_rom_t := build_hdmi_edid("FPGA-HDMI");
 signal sAddr : natural range 0 to 2**kAddrBits - 1;
 
 type state_type is (stIdle, stRead, stWrite, stRegAddress); 

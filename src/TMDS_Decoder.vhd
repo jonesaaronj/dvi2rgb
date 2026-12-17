@@ -64,7 +64,8 @@ entity TMDS_Decoder is
       kTimeoutMs : natural := 50; --what is the maximum time interval for a blank to be detected
       kRefClkFrqMHz : natural := 200; --what is the RefClk frequency
       kIDLY_TapValuePs : natural := 78; --delay in ps per tap
-      kIDLY_TapWidth : natural := 5); --number of bits for IDELAYE2 tap counter
+      kIDLY_TapWidth : natural := 5; --number of bits for IDELAYE2 tap counter
+      kChannelIndex : natural := 0); -- 0=Blue, 1=Green, 2=Red (for HDMI Video Guard Band)
    Port (
       PixelClk : in std_logic;   --Recovered TMDS clock x1 (CLKDIV)
       SerialClk : in std_logic;  --Recovered TMDS clock x5 (CLK)
@@ -76,6 +77,7 @@ entity TMDS_Decoder is
       sDataIn_n : in std_logic;  --TMDS data channel negative
       
       --Decoded parallel data
+      pRawTmdsOut : out std_logic_vector(9 downto 0);
       pDataIn : out std_logic_vector(7 downto 0);
       pC0 : out std_logic;
       pC1 : out std_logic;
@@ -109,7 +111,14 @@ signal pIDLY_CNT : std_logic_vector(kIDLY_TapWidth-1 downto 0);
 constant kTimeoutEnd : natural := kTimeoutMs * 1000 * kRefClkFrqMHz;
 signal rTimeoutCnt : natural range 0 to kTimeoutEnd-1;
 signal pTimeoutRst, pTimeoutOvf, rTimeoutRst, rTimeoutOvf : std_logic;
+signal kVidGuardBand : std_logic_vector(9 downto 0);
+
+-- Add pPrevWasCtl alongside pPrevWasVidGB, pInVideoPeriod:
+signal pPrevWasCtl, pPrevWasVidGB, pInVideoPeriod : std_logic := '0';
+
 begin
+
+kVidGuardBand <= "1011001100" when kChannelIndex /= 1 else "0100110011";
 
 dbg_pAlignErr <= pAlignErr_int;
 dbg_pBitslip <= pBitslip;
@@ -251,52 +260,86 @@ ChannelBondX: entity work.ChannelBond
 
 pMeRdy <= pMeRdy_int;
 
+-- Forward aligned, channel-bonded 10-bit TMDS symbol for HDMI Data Island decoding
+pRawTmdsOut <= pDataInBnd;
+
 -- Below performs the 10B-8B decoding function
 -- DVI Specification: Section 3.3.3, Figure 3-6, page 31. 
 pDataIn8b <=   pDataInBnd(7 downto 0) when pDataInBnd(9) = '0' else
                not pDataInBnd(7 downto 0);
-               
+
 TMDS_Decode: process (PixelClk)
 begin
    if Rising_Edge(PixelClk) then
       if (pMeRdy_int = '1' and pOtherChRdy = "11") then
-         pDataIn <= x"00"; --added for VGA-compatibility (blank pixel needed during blanking)
+         pDataIn <= x"00";
          
          case (pDataInBnd) is
-            --Control tokens decode straight to C0, C1 values
             when kCtlTkn0 =>
                pC0 <= '0';
                pC1 <= '0';
                pVde <= '0';
+               pInVideoPeriod <= '0';
+               pPrevWasVidGB  <= '0';
+               pPrevWasCtl    <= '1';
             when kCtlTkn1 =>
                pC0 <= '1';
                pC1 <= '0';
-               pVde <= '0';               
+               pVde <= '0';
+               pInVideoPeriod <= '0';
+               pPrevWasVidGB  <= '0';
+               pPrevWasCtl    <= '1';
             when kCtlTkn2 =>
                pC0 <= '0';
                pC1 <= '1';
                pVde <= '0';
+               pInVideoPeriod <= '0';
+               pPrevWasVidGB  <= '0';
+               pPrevWasCtl    <= '1';
             when kCtlTkn3 =>
                pC0 <= '1';
                pC1 <= '1';
                pVde <= '0';
-            --If not control token, it's encoded data
+               pInVideoPeriod <= '0';
+               pPrevWasVidGB  <= '0';
+               pPrevWasCtl    <= '1';
+
             when others =>
-               pVde <= '1'; 
-               pDataIn(0) <= pDataIn8b(0);
-               for iBit in 1 to 7 loop
-                  if (pDataInBnd(8) = '1') then
-                     pDataIn(iBit) <= pDataIn8b(iBit) xor pDataIn8b(iBit-1);
-                  else
-                     pDataIn(iBit) <= pDataIn8b(iBit) xnor pDataIn8b(iBit-1);
-                  end if;
-               end loop;                           
+               pPrevWasCtl <= '0';
+               if (pInVideoPeriod = '1') then
+                  pVde <= '1';
+                  pDataIn(0) <= pDataIn8b(0);
+                  for iBit in 1 to 7 loop
+                     if (pDataInBnd(8) = '1') then
+                        pDataIn(iBit) <= pDataIn8b(iBit) xor pDataIn8b(iBit-1);
+                     else
+                        pDataIn(iBit) <= pDataIn8b(iBit) xnor pDataIn8b(iBit-1);
+                     end if;
+                  end loop;
+               elsif (pPrevWasVidGB = '1' and pDataInBnd = kVidGuardBand) then
+                  -- 2nd clock of HDMI Video Guard Band -> next clock is active video
+                  pInVideoPeriod <= '1';
+                  pPrevWasVidGB  <= '0';
+                  pVde <= '0';
+               elsif (pPrevWasCtl = '1' and pDataInBnd = kVidGuardBand) then
+                  -- 1st clock of HDMI Video Guard Band immediately following Control/Preamble
+                  pPrevWasVidGB <= '1';
+                  pVde <= '0';
+               else
+                  -- Either inside an HDMI Data Island (starts with Data Island Guard Band)
+                  -- or unguarded blanking: keep pVde = '0'
+                  pPrevWasVidGB <= '0';
+                  pVde <= '0';
+               end if;
          end case;
-      else --if we are not aligned on all channels, gate outputs
+      else
          pC0 <= '0';
          pC1 <= '0';
          pVde <= '0';
          pDataIn <= x"00";
+         pInVideoPeriod <= '0';
+         pPrevWasVidGB  <= '0';
+         pPrevWasCtl    <= '0';
       end if;
    end if;
 end process;
