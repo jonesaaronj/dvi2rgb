@@ -13,7 +13,7 @@ entity hdmi_audio_extractor is
 
         -- Output interface for all HDMI Audio Packets
         pkt_valid  : out std_logic; -- 1-cycle pulse when an audio packet is captured
-        pkt_type   : out std_logic_vector(7 downto 0);  -- 0x01=ACR, 0x02=Audio Samples, 0x84=Audio InfoFrame
+        pkt_type   : out std_logic_vector(7 downto 0);  -- Captured Packet Type (HB0)
         pkt_header : out std_logic_vector(23 downto 0); -- Full 24-bit Header (HB2, HB1, HB0)
         pkt_sub0   : out std_logic_vector(55 downto 0); -- Subpacket 0 (56 data bits, ECC stripped)
         pkt_sub1   : out std_logic_vector(55 downto 0); -- Subpacket 1 (56 data bits)
@@ -24,7 +24,7 @@ end hdmi_audio_extractor;
 
 architecture Behavioral of hdmi_audio_extractor is
 
-    -- HDMI 1.4 Data Island Leading & Trailing Guard Band (Ch1 & Ch2)
+    -- HDMI 1.4+ Data Island Leading & Trailing Guard Band (Ch1 & Ch2)
     -- Reversed for Digilent pDataInBnd(9 downto 0) where bit 0 is first on the wire
     constant DI_GUARD_BAND : std_logic_vector(9 downto 0) := "1100110010";
 
@@ -109,11 +109,20 @@ begin
                         if clk_cnt = 31 then
                             clk_cnt <= (others => '0');
 
-                            -- Check Header Byte 0 (HB0) for audio-related packets (now includes bit 31!)
+                            -- UPDATED: Check Header Byte 0 (HB0) for all HDMI Audio & Metadata packets
                             case v_hdr_shift(7 downto 0) is
                                 when x"01" | -- Audio Clock Regeneration (N / CTS)
-                                     x"02" | -- Audio Sample Packet (L-PCM)
-                                     x"84" => -- Audio InfoFrame
+                                     x"02" | -- Audio Sample Packet (L-PCM, AC-3, DTS, E-AC-3 / Atmos)
+                                     x"07" | -- One Bit Audio Sample Packet (SACD / DSD)
+                                     x"08" | -- DST Audio Packet (Compressed SACD / DSD)
+                                     x"09" | -- High Bitrate (HBR) Audio Stream Packet (Dolby TrueHD / Atmos, DTS-HD MA)
+                                     x"0B" | -- 3D Audio Sample Packet (up to 32-ch L-PCM)
+                                     x"0C" | -- One Bit 3D Audio Sample Packet (3D DSD)
+                                     x"0E" | -- Multi-Stream Audio Sample Packet (HDMI 2.0+)
+                                     x"0F" | -- One Bit Multi-Stream Audio Sample Packet (HDMI 2.0+)
+                                     x"0A" | -- Gamut Metadata Packet (sometimes carries audio/video sync metadata)
+                                     x"84" | -- Audio InfoFrame (Channel count, Speaker allocation, Coding type)
+                                     x"87" => -- NTSC VBI / Extended Audio Metadata (if used by source)
                                     pkt_valid  <= '1';
                                     pkt_type   <= v_hdr_shift(7 downto 0);
                                     pkt_header <= v_hdr_shift(23 downto 0);
@@ -122,7 +131,7 @@ begin
                                     pkt_sub2   <= v_sub2_shift(55 downto 0);
                                     pkt_sub3   <= v_sub3_shift(55 downto 0);
                                 when others =>
-                                    null; -- Ignore AVI InfoFrames / Null packets
+                                    null; -- Ignore Video AVI InfoFrames, Vendor Specific, Null packets, etc.
                             end case;
                         else
                             clk_cnt <= clk_cnt + 1;
